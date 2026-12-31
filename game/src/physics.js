@@ -1,7 +1,11 @@
 // physics.js — deterministic stone physics: ice friction, curl from rotation,
 // elastic stone-on-stone collisions, sweeping, and the house scoring rule.
-// Pure functions over plain stone objects; the AI and the aim preview run the
-// exact same step() the live game does, so what is predicted is what happens.
+// Pure functions over plain stone objects; the AI, the skip advisor, the aim
+// preview and the NO SWEEP ghost line all run the exact same step() the live
+// game does, so what is predicted is what happens. The two predicted lines
+// differ only in one input: whether the brushes work. That difference is the
+// whole game — sweeping holds the line and carries the stone, so the swept
+// line and the ghost line visibly split apart on their way to the house.
 
 import { SHEET, MATCH, weightToSpeed } from './config.js';
 
@@ -34,8 +38,8 @@ export function deliver(stone, aim, weight, turn) {
 
 /**
  * Advance every stone by dt seconds.
- * opts: { friction, sweepingId } — sweeping applies to one moving stone.
- * Returns collision events [{a, b, impact}] for sound and ice spray.
+ * opts: { friction, sweepingId, sweepPower } — sweeping applies to one
+ * moving stone. Returns collision events [{a, b, impact, x, y}].
  */
 export function step(stones, dt, opts) {
   const events = [];
@@ -50,7 +54,8 @@ export function step(stones, dt, opts) {
       (1 - (1 - MATCH.sweepFrictionFactor) * power);
 
     // Curl: rotation bends the line, and the bend grows as the stone slows —
-    // the late curl every curler plays for. Sweeping straightens it out.
+    // the late curl every curler plays for. Sweeping straightens it out:
+    // under the brushes only sweepCurlFactor of the bend survives.
     if (s.spin !== 0) {
       const late = 0.3 + 0.7 * Math.max(0, 1 - speed / 460);
       const lat = s.spin * MATCH.curlAccel * late *
@@ -143,27 +148,43 @@ export function scoreHouse(stones) {
   return { team, points: counting.length, counting, shot: live[0] };
 }
 
-/** The GOLD sweepers' rule, shared by live play and every simulation of it:
- *  they work when their stone runs slow and is still short of the house. */
+/** The sweepers' rule, shared by live play and every simulation of it: they
+ *  work the stone until it reaches the house, then step off and let the late
+ *  curl bite. The swept preview line assumes exactly this. */
+export const sweepLine = (s) =>
+  !!s && s.moving && !s.removed && s.x < SHEET.house.x - SHEET.house.r;
+
+/** The GOLD sweepers' older, lazier rule inside the AI search: they only
+ *  start when their stone runs slow, so the search never plans a line its
+ *  own sweepers then ruin. */
 export const autoSweeping = (s) =>
   !!s && s.moving && !s.removed &&
   speedOf(s) < 185 && s.x < SHEET.house.x - 110;
 
-/** Run a cloned position to rest; used by the aim preview and the AI search.
- *  opts.autoSweepId: that stone gets the GOLD sweepers in simulation exactly
- *  as it will live — the search never plans a line its sweepers then ruin. */
+/**
+ * Run a cloned position to rest; used by the aim preview, the ghost line,
+ * the advisor and the AI search. Sweeping in simulation, in priority order:
+ *   opts.sweepWhen(stone) — a rule re-checked every step (the swept line);
+ *   opts.sweepId          — sweep that stone unconditionally;
+ *   opts.autoSweepId      — the GOLD sweepers' rule for that stone;
+ *   none of those         — nobody sweeps: this is the NO SWEEP ghost.
+ * recordPathOf: a stone in the array whose path is sampled into `path`.
+ */
 export function simulate(stones, friction, maxSteps = 1400, recordPathOf = null, opts = {}) {
   const path = [];
   const dt = 1 / 60;
   let touched = false;
-  const sweptStone = opts.autoSweepId
-    ? stones.find((s) => s.id === opts.autoSweepId) : null;
+  const watched = opts.sweepWhen || opts.sweepId || opts.autoSweepId
+    ? stones.find((s) => s.id === (opts.sweepStoneId ?? opts.sweepId ?? opts.autoSweepId))
+    : null;
   for (let i = 0; i < maxSteps && anyMoving(stones); i++) {
-    const events = step(stones, dt, {
-      friction,
-      sweepingId: opts.sweepId ??
-        (sweptStone && autoSweeping(sweptStone) ? sweptStone.id : null),
-    });
+    let sweepingId = null;
+    if (opts.sweepWhen && watched && opts.sweepWhen(watched)) sweepingId = watched.id;
+    else if (opts.sweepId) sweepingId = opts.sweepId;
+    else if (opts.autoSweepId && watched && autoSweeping(watched)) {
+      sweepingId = watched.id;
+    }
+    const events = step(stones, dt, { friction, sweepingId });
     if (events.length) touched = true;
     if (recordPathOf && i % 3 === 0) path.push({ x: recordPathOf.x, y: recordPathOf.y });
   }
@@ -174,25 +195,62 @@ export function simulate(stones, friction, maxSteps = 1400, recordPathOf = null,
 /** Aim angle that actually arrives at (tx, ty) at this weight and turn.
  *  Curl compensation is not a constant: a heavy take-out barely bends, a
  *  light draw bends a lot, so solve it by simulating an empty sheet and
- *  correcting the line three times. Used by the player target and the AI. */
-export function aimForTarget(tx, ty, weight, turn, friction) {
+ *  correcting the line. opts.sweep solves for the swept line (brushes work
+ *  until the house), which is the line the player is shown. The correction
+ *  uses where the stone finishes, not where it crosses the target's x,
+ *  because the late curl keeps bending it after that crossing. */
+export function aimForTarget(tx, ty, weight, turn, friction, opts = {}) {
   let aim = Math.atan2(ty - SHEET.centerY, tx - SHEET.releaseX);
-  for (let i = 0; i < 3; i++) {
+  for (let i = 0; i < 5; i++) {
     const stone = makeStone('red', SHEET.releaseX, SHEET.centerY);
     deliver(stone, aim, weight, turn);
-    let yAtTarget = null;
     for (let k = 0; k < 1400 && stone.moving; k++) {
-      const px = stone.x, py = stone.y;
-      step([stone], 1 / 60, { friction, sweepingId: null });
-      if (px < tx && stone.x >= tx) {
-        const f = (tx - px) / Math.max(1e-6, stone.x - px);
-        yAtTarget = py + (stone.y - py) * f;
-        break;
-      }
+      step([stone], 1 / 60, {
+        friction,
+        sweepingId: opts.sweep && sweepLine(stone) ? stone.id : null,
+      });
     }
-    const errY = (yAtTarget ?? stone.y) - ty;
-    if (Math.abs(errY) < 0.5) break;
-    aim -= errY / Math.max(120, tx - SHEET.releaseX);
+    const errY = stone.y - ty;
+    if (Math.abs(errY) < 0.6) break;
+    aim -= errY / Math.max(160, tx - SHEET.releaseX);
   }
   return aim;
+}
+
+/** Largest lateral distance of a path from the straight line from->to.
+ *  This is the measured bend behind the CURL readout: release to button is
+ *  the straight line, the stone's arc bulges away from it. */
+export function lateralDeviation(path, from, to) {
+  const dx = to.x - from.x, dy = to.y - from.y;
+  const len = Math.hypot(dx, dy) || 1;
+  let max = 0;
+  for (const p of path) {
+    const d = Math.abs((p.x - from.x) * dy - (p.y - from.y) * dx) / len;
+    if (d > max) max = d;
+  }
+  return max;
+}
+
+/** Interpolated y of a path at a given x, or null if it never gets there. */
+export function pathYAt(path, x) {
+  for (let i = 1; i < path.length; i++) {
+    if (path[i - 1].x < x && path[i].x >= x) {
+      const f = (x - path[i - 1].x) / Math.max(1e-6, path[i].x - path[i - 1].x);
+      return path[i - 1].y + (path[i].y - path[i - 1].y) * f;
+    }
+  }
+  return null;
+}
+
+/** How far apart the swept line and the NO SWEEP ghost are inside the house:
+ *  the vertical split at a house x both lines reach, else the distance
+ *  between where the two stones finish. Measured, never asserted. */
+export function lineSplit(sweptPath, ghostPath) {
+  for (const x of [980, 950, 920]) {
+    const a = pathYAt(sweptPath, x), b = pathYAt(ghostPath, x);
+    if (a != null && b != null) return Math.abs(a - b);
+  }
+  const a = sweptPath[sweptPath.length - 1], b = ghostPath[ghostPath.length - 1];
+  if (!a || !b) return 0;
+  return Math.hypot(a.x - b.x, a.y - b.y);
 }
